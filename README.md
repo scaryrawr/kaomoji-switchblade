@@ -19,8 +19,14 @@ paste it into the frontmost app (or **Copy**). An **inline** Root search command
 
 ## Install
 
-The repo includes `plugin.wasm`, built against official Switchblade ABI 1 (`v0.1.20`).
-Install directly; no Switchblade source checkout is needed:
+Install from the published GitHub release:
+
+```sh
+switchblade ext install github:scaryrawr/kaomoji-switchblade --yes
+```
+
+The repo also includes `plugin.wasm`, built against official Switchblade ABI 1 (`v0.1.20`),
+so a local checkout installs directly; no Switchblade source checkout is needed:
 
 ```sh
 switchblade ext validate . --json
@@ -71,6 +77,13 @@ Set `SWITCHBLADE=/path/to/switchblade` to also run official `ext validate`. GitH
 the same script on pull requests and pushes to `main`, using Blood `0.0.28`, LLD `23.1.8`, and
 Switchblade `0.1.20` on `macos-15`.
 
+## Releases
+
+The `github:` install source reads `switchblade.toml` and the wasm named in it from the release
+assets. Pushing a `v*` tag runs the full checks and publishes a release with exactly those two
+assets (`switchblade.toml`, `plugin.wasm`). Pin a version with
+`switchblade ext install github:scaryrawr/kaomoji-switchblade@v0.1.0`.
+
 ## Layout
 
 ```
@@ -84,5 +97,7 @@ tools/generate.blood  data/ → data.blood
 tools/build.sh      generate + build using the vendored official helper
 tools/ci.sh         standalone checks, lint, and WASM freshness
 .github/workflows/ci.yml  pull-request and main-branch CI
+.github/workflows/release.yml  tag-triggered release with install assets
+.github/actions/setup-toolchain/  pinned Blood/LLD/Switchblade toolchain
 vendor/switchblade/ official v0.1.20 guest ABI/build helper (MIT)
 ```

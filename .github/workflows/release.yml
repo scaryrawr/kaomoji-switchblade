@@ -1,0 +1,39 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      BLOOD_CPU: generic
+      BLOOD_JOBS: 1
+      SWITCHBLADE: switchblade
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-toolchain
+
+      - name: Verify toolchain
+        run: |
+          blood --version
+          wasm-ld --version | grep '23.1.8'
+          switchblade --version
+
+      - name: Blood checks, lint, and WASM freshness
+        run: bash tools/ci.sh
+
+      - name: Create release with install assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" \
+            switchblade.toml plugin.wasm \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes
