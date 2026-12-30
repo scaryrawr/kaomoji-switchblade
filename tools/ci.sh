@@ -1,8 +1,8 @@
 #!/bin/sh
-# Run the repo's standalone CI checks without modifying the checkout.
+# Run the repo's standalone CI checks and build plugin.wasm.
 set -eu
 
-ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
 BLOOD="${BLOOD:-blood}"
@@ -13,10 +13,6 @@ if ! command -v "$BLOOD" >/dev/null 2>&1; then
 fi
 if ! command -v wasm-ld >/dev/null 2>&1; then
     echo "ci: wasm-ld was not found (install LLVM/LLD)" >&2
-    exit 1
-fi
-if [ ! -f plugin.wasm ]; then
-    echo "ci: plugin.wasm is missing; run bash tools/build.sh and commit it" >&2
     exit 1
 fi
 
@@ -52,18 +48,12 @@ printf 'Workspace { members: ["plugin", "plugin-wasm", "guest"] }\n' > "$STAGE/w
     "$BLOOD" lint
 )
 
-# Build from the temporary clean copy and require the checked-in artifact to match.
-(
-    cd "$TMP/src"
-    bash tools/build.sh -o "$TMP/plugin.wasm"
-)
-if ! cmp -s "$ROOT/plugin.wasm" "$TMP/plugin.wasm"; then
-    echo "ci: plugin.wasm is stale; run bash tools/build.sh and commit the updated file" >&2
-    exit 1
-fi
-echo "ci: plugin.wasm is up to date"
+# Build a fresh ignored artifact in the checkout; releases upload this output.
+rm -f plugin.wasm
+bash tools/build.sh
 
 # CI supplies SWITCHBLADE to also validate with the official release CLI.
 if [ -n "${SWITCHBLADE:-}" ]; then
     "$SWITCHBLADE" ext validate "$ROOT" --json
 fi
+echo "ci: built plugin.wasm"

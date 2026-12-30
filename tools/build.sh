@@ -5,7 +5,7 @@ set -eu
 cd "$(dirname "$0")/.."
 
 BLOOD="${BLOOD:-blood}"
-# Keep artifacts reproducible across builders; callers can override these explicitly.
+# Keep output deterministic for a given toolchain; callers can override these explicitly.
 BLOOD_CPU="${BLOOD_CPU:-generic}"
 BLOOD_JOBS="${BLOOD_JOBS:-1}"
 export BLOOD_CPU BLOOD_JOBS

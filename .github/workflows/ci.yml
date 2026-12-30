@@ -27,5 +27,5 @@ jobs:
           wasm-ld --version | grep -F 'LLD 23.1.8'
           switchblade --version
 
-      - name: Blood checks, lint, and WASM freshness
+      - name: Blood checks, lint, and fresh WASM build
         run: bash tools/ci.sh

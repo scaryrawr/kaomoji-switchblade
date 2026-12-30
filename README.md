@@ -25,10 +25,11 @@ Install from the published GitHub release:
 switchblade ext install github:scaryrawr/kaomoji-switchblade --yes
 ```
 
-The repo also includes `plugin.wasm`, built against official Switchblade ABI 1 (`v0.1.20`),
-so a local checkout installs directly; no Switchblade source checkout is needed:
+To install a local checkout, build the ignored `plugin.wasm` first. No Switchblade source
+checkout is needed; the official `v0.1.20` guest ABI and build helper are vendored:
 
 ```sh
+bash tools/build.sh
 switchblade ext validate . --json
 switchblade ext install . --yes
 switchblade ext logs kaomoji # trap/error log if a view misbehaves
@@ -37,12 +38,12 @@ switchblade ext logs kaomoji # trap/error log if a view misbehaves
 ## Rebuild
 
 Rebuilding from Blood source requires only the `blood` toolchain and `wasm-ld`.
-Builds default to generic CPU and one job for reproducible WASM artifacts.
-The official `v0.1.20` guest ABI and build helper are vendored under
-`vendor/switchblade/` (MIT; see its README and license):
+Builds default to generic CPU and one job for deterministic output. `plugin.wasm` is a build
+output and is not checked in. The official `v0.1.20` guest ABI and build helper are vendored
+under `vendor/switchblade/` (MIT; see its README and license):
 
 ```sh
-bash tools/build.sh # regenerates data.blood, then builds plugin.wasm
+bash tools/build.sh # regenerates data.blood, then builds the ignored plugin.wasm
 ```
 
 `tools/generate.blood` folds `data/kaomoji.json` + `data/keywords.tsv` into `data.blood`:
@@ -66,8 +67,8 @@ provider); it does not limit the full list.
 
 ## Checks
 
-Run the standalone CI checks (Blood check/lint for the generator and plugin, a clean rebuild,
-and a byte-for-byte WASM freshness check):
+Run the standalone CI checks (Blood check/lint for the generator and plugin, and a fresh build
+of the ignored `plugin.wasm`):
 
 ```sh
 bash tools/ci.sh
@@ -80,22 +81,22 @@ Switchblade `0.1.20` on Ubuntu 24.04 (`ubuntu-24.04`).
 ## Releases
 
 The `github:` install source reads `switchblade.toml` and the wasm named in it from the release
-assets. Pushing a `v*` tag runs the full checks on Linux and publishes a release with exactly
-those two assets (`switchblade.toml`, `plugin.wasm`). Pin a version with
+assets. Pushing a `v*` tag runs the full checks on Linux, builds `plugin.wasm`, and publishes
+a release with exactly those two assets (`switchblade.toml`, `plugin.wasm`). Pin a version with
 `switchblade ext install github:scaryrawr/kaomoji-switchblade@v0.1.0`.
 
 ## Layout
 
 ```
 plugin.blood        the plugin (init/on/draw, search, clipboard)
-plugin.wasm         bundled official-ABI install artifact
+plugin.wasm         generated official-ABI install artifact (not checked in)
 data.blood          generated dataset consts (do not edit)
 data/kaomoji.json   vendored upstream collection (MIT)
 data/keywords.tsv   English keyword enrichment (original)
 data/SOURCES.md     attribution
 tools/generate.blood  data/ → data.blood
 tools/build.sh      generate + build using the vendored official helper
-tools/ci.sh         standalone checks, lint, and WASM freshness
+tools/ci.sh         standalone checks, lint, and fresh WASM build
 .github/workflows/ci.yml  pull-request and main-branch CI
 .github/workflows/release.yml  tag-triggered release with install assets
 .github/actions/setup-toolchain/  pinned Blood/LLD/Switchblade toolchain
