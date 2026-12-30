@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      BLOOD_CPU: generic
+      BLOOD_JOBS: 1
+      SWITCHBLADE: switchblade
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.28
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="blood-0.0.28-macos-arm64.tar.gz"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.28/$archive" -o "$RUNNER_TEMP/$archive"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.28/SHA256SUMS.txt" -o "$RUNNER_TEMP/SHA256SUMS.txt"
+          (cd "$RUNNER_TEMP" && grep "  $archive\$" SHA256SUMS.txt | shasum -a 256 -c -)
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Install LLD 23.1.8
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew list lld@23 >/dev/null 2>&1 || brew install lld@23
+          lld_bin="$(brew --prefix lld@23)/bin"
+          echo "$lld_bin" >> "$GITHUB_PATH"
+          export PATH="$lld_bin:$PATH"
+          wasm-ld --version | grep '23.1.8'
+
+      - name: Install Switchblade 0.1.20
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="Switchblade-0.1.20-macos-arm64.zip"
+          curl -fsSL "https://github.com/anomalyco/switchblade/releases/download/v0.1.20/$archive" -o "$RUNNER_TEMP/$archive"
+          echo "86aee2078d2d7ceb088c3bb1ec77c5e04f1c8b8e83bd0fbd1a86d09565e4fbe8  $RUNNER_TEMP/$archive" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP/switchblade"
+          echo "$RUNNER_TEMP/switchblade/Switchblade.app/Contents/MacOS" >> "$GITHUB_PATH"
+
+      - name: Verify toolchain
+        run: |
+          blood --version
+          wasm-ld --version
+          switchblade --version
+
+      - name: Blood checks, lint, and WASM freshness
+        run: bash tools/ci.sh
