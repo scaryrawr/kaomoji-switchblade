@@ -1,0 +1,6 @@
+/// Kaomoji plugin for Switchblade.
+Package {
+    name: "kaomoji"
+    caps: []
+    deps: [Dep { name: "plugin" }]
+}

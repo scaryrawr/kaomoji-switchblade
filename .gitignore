@@ -1,0 +1,7 @@
+# Generated source (rebuild with tools/generate.blood)
+data.blood
+
+# plugin.wasm is included so `switchblade ext install .` works without a Switchblade checkout.
+
+# Local QA captures
+.qa/

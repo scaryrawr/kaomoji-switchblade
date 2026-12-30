@@ -1,0 +1,192 @@
+/// Generate `data.blood` from `data/kaomoji.json` + `data/keywords.tsv`.
+///
+/// The upstream collection (kaomojiya-collection/kaomoji-collection, MIT) keys categories
+/// by romaji slug with no English names, so this generator also folds in the hand-written
+/// English keyword file. Output is a Blood source file with:
+///
+/// - `SLUGS` / `OFFSETS` / `COUNTS` / `KEYWORDS`: small newline-delimited text consts,
+///   parsed once at plugin init.
+/// - `TSV`: the whole dataset as `slug\tkaomoji` lines. The plugin slices per-category
+///   byte ranges out of it, so init never touches the big blob.
+///
+/// Kaomoji are HTML-entity-unescaped (`&gt;` etc.), whitespace-sanitized (tabs/newlines
+/// become spaces), and globally de-duplicated keeping first occurrence.
+namespace kaomoji_gen
+
+priv const MAX_JSON_DEPTH: u64 = 8
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad, std.Malformed }
+{
+    let raw = std.sys.Fs.read_text("data/kaomoji.json")?
+    let root = std.json.decode_value_bytes(std.bytes.of_str(raw), MAX_JSON_DEPTH)?
+    let .Object { keys, values } = root else {
+        std.sys.Stdio.eprintln("generate: expected a JSON object at the root")
+        return 1
+    }
+    let kw_raw = std.sys.Fs.read_text("data/keywords.tsv")?
+    let keywords = parse_keywords(kw_raw)
+
+    let seen: Set<str> = Set.new<str>()
+    let tsv: str = ""
+    let slug_lines: str = ""
+    let offset_lines: str = ""
+    let count_lines: str = ""
+    let cats: u64 = 0
+    let kept: u64 = 0
+    let skipped_dup: u64 = 0
+    let warn_lines: Vec<str> = []
+
+    for i in 0..keys.len() {
+        let slug = keys[i].clone()
+        let .List { items } = values[i] else { continue }
+        if !keywords.contains(slug) { warn_lines.push(slug.clone()) }
+        let block: str = ""
+        let n: u64 = 0
+        for j in 0..items.len() {
+            let .Str { value: k } = items[j] else { continue }
+            let clean = sanitize(unescape_entities(k))
+            if clean.is_empty() { continue }
+            if seen.contains(clean) { skipped_dup += 1; continue }
+            seen.insert(clean.clone())
+            block.push("$slug\t$clean\n")
+            n += 1
+        }
+        if n == 0 { continue }
+        if cats > 0 { tsv.push("\n") }
+        let start = tsv.len()
+        tsv.push(block[..block.len() - 1]) // drop the block's trailing newline
+        push_line(mut slug_lines, slug)
+        push_u64_line(mut offset_lines, start)
+        push_u64_line(mut count_lines, n)
+        cats += 1
+        kept += n
+    }
+
+    let keyword_block = build_keyword_block(slug_lines, keywords)
+    let out = render_data(DataOutput {
+        slug_lines: slug_lines,
+        offset_lines: offset_lines,
+        count_lines: count_lines,
+        keyword_block: keyword_block,
+        tsv: tsv,
+    })
+    std.sys.Fs.write("data.blood", std.bytes.of_str(out))?
+    std.sys.Stdio.write_out("generate: $cats categories, $kept kaomoji kept, $skipped_dup duplicates dropped\n")?
+    if !warn_lines.is_empty() {
+        std.sys.Stdio.eprintln("generate: WARNING no keywords for: ${std.text.join(warn_lines, " ")}")
+    }
+    0
+}
+
+/// `slug\tk1,k2` lines → map. Comments (`#`) and blanks skipped.
+priv fn parse_keywords(raw: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new<str, str>()
+    for line in raw.lines() {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let tab = line.find("\t") catch { std.NotFound { .. } => line.len() }
+        if tab >= line.len() { continue }
+        let slug = line[..tab].clone()
+        let kws = line[tab + 1..].clone()
+        if slug.is_empty() || kws.is_empty() { continue }
+        m.insert(slug, kws)
+    }
+    m
+}
+
+/// Unescape the HTML entities the upstream JSON carries (`&gt;`, `&#x27;`, …).
+priv fn unescape_entities(s: str) -> str {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Tabs/newlines break the line-based TSV; collapse them to spaces and remove other controls.
+/// Preserve UTF-8 while dropping C0/DEL and the two-byte C1 control range.
+priv fn sanitize(s: str) -> str {
+    let cleaned: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\t' || c == '\n' || c == '\r' {
+            cleaned.push_byte(' ')
+        } else if c < 0x20 || c == 0x7f {
+            // Drop C0 controls and DEL.
+        } else if c == 0xc2 && i + 1 < s.len() && s.byte(i + 1) >= 0x80 && s.byte(i + 1) <= 0x9f {
+            // Drop U+0080..U+009F as a complete UTF-8 sequence.
+            i += 1
+        } else {
+            cleaned.push_byte(c)
+        }
+        i += 1
+    }
+    let out = cleaned.to_str() ?? s.clone()
+    out.trim()
+}
+
+priv fn push_line(mut s: str, line: str) {
+    if !s.is_empty() { s.push("\n") }
+    s.push(line)
+}
+
+priv fn push_u64_line(mut s: str, v: u64) {
+    if !s.is_empty() { s.push("\n") }
+    s.push("${v}")
+}
+
+priv fn build_keyword_block(slug_lines: str, keywords: Map<str, str>) -> str {
+    let out: str = ""
+    // Use the retained slug list, not all source keys: dropped categories must not shift rows.
+    for slug in slug_lines.lines() {
+        let kws = keywords.lookup(slug) ?? ""
+        push_line(mut out, "${slug}\t$kws")
+    }
+    out
+}
+
+/// Escape a string into a Blood `"…"` literal (byte-safe: UTF-8 passes through).
+priv fn escape_literal(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' { b.push_str("\\\\") }
+        else if c == '"' { b.push_str("\\\"") }
+        else if c == '\n' { b.push_str("\\n") }
+        else if c == '\t' { b.push_str("\\t") }
+        else if c == '\r' { b.push_str("\\r") }
+        else if c < 0x20 || c == 0x7f { b.push_byte(' ') }
+        else if c == 0xc2 && i + 1 < s.len() && s.byte(i + 1) >= 0x80 && s.byte(i + 1) <= 0x9f {
+            b.push_byte(' ')
+            i += 1
+        } else { b.push_byte(c) }
+        i += 1
+    }
+    b.push_byte('"')
+    b.to_str() ?? ""
+}
+
+priv struct DataOutput {
+    slug_lines: str
+    offset_lines: str
+    count_lines: str
+    keyword_block: str
+    tsv: str
+}
+
+priv fn render_data(data: DataOutput) -> str {
+    let out: str = ""
+    out.push("/// Generated by tools/generate.blood from data/kaomoji.json + data/keywords.tsv.\n")
+    out.push("/// Upstream: kaomojiya-collection/kaomoji-collection (MIT). Do not edit by hand.\n")
+    out.push("namespace kaomoji_data\n\n")
+    out.push("pub const SLUGS: str = ${escape_literal(data.slug_lines)}\n\n")
+    out.push("pub const OFFSETS: str = ${escape_literal(data.offset_lines)}\n\n")
+    out.push("pub const COUNTS: str = ${escape_literal(data.count_lines)}\n\n")
+    out.push("pub const KEYWORDS: str = ${escape_literal(data.keyword_block)}\n\n")
+    out.push("pub const TSV: str = ${escape_literal(data.tsv)}\n")
+    out
+}

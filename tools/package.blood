@@ -1,0 +1,4 @@
+Package {
+    name: "kaomoji_gen"
+    caps: [.Fs, .Stdio]
+}
