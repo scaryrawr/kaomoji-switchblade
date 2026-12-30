@@ -1,0 +1,88 @@
+# Kaomoji — Switchblade extension
+
+Search and paste kaomoji (顔文字) from Switchblade. Summon the launcher, run **Kaomoji**,
+type an emotion (`sad`, `cat`, `jealous`, `mukatsuku`, …), pick a face, press **Return** to
+paste it into the frontmost app (or **Copy**). An **inline** Root search command
+(`Search Kaomoji`) also surfaces the top matches as you type in Root.
+
+- 36,071 unique kaomoji across 535 categories, from
+  [kaomojiya-collection/kaomoji-collection](https://github.com/kaomojiya-collection/kaomoji-collection)
+  (MIT — see `data/SOURCES.md`). Results use list rows with the kaomoji as the title, its
+  category as the subtitle, and Paste/Copy actions.
+- The upstream names are romaji-only and its npm `search()` matches category names by
+  substring only, so `data/keywords.tsv` adds hand-written English keywords for every
+  category (`akubi` → sigh/yawn, `mukatsuku` → irritated, `kanpai` → cheers/toast, …).
+  Search ranks an exact whole-query slug first, then scores categories exact > prefix >
+  substring > subsequence over English keywords, slugs and romaji, summed across query tokens.
+  Strong category matches are shown first. If only weak subsequence matches exist, a raw text
+  scan is tried for art queries like `owo` or `T_T`; if it finds nothing, those weak matches are used.
+
+## Install
+
+The repo includes `plugin.wasm`, built against official Switchblade ABI 1 (`v0.1.20`).
+Install directly; no Switchblade source checkout is needed:
+
+```sh
+switchblade ext validate . --json
+switchblade ext install . --yes
+switchblade ext logs kaomoji # trap/error log if a view misbehaves
+```
+
+## Rebuild
+
+Rebuilding from Blood source requires only the `blood` toolchain and `wasm-ld`.
+Builds default to generic CPU and one job for reproducible WASM artifacts.
+The official `v0.1.20` guest ABI and build helper are vendored under
+`vendor/switchblade/` (MIT; see its README and license):
+
+```sh
+bash tools/build.sh # regenerates data.blood, then builds plugin.wasm
+```
+
+`tools/generate.blood` folds `data/kaomoji.json` + `data/keywords.tsv` into `data.blood`:
+HTML entities unescaped, controls sanitized, global de-duplication, and per-category
+byte offsets so the plugin slices categories out of one big string instead of parsing JSON
+at init (the wasm sandbox's fuel budget does not allow that).
+
+## Sandbox and paging
+
+Plugin views are fuel-metered, so the full view uses a list of small pages rather than
+building one enormous CBOR view. Each page contains at most 20 data rows. When another page
+is available, a final **More** row invokes the official `more` action to load the next page;
+this works with official Switchblade releases without host-side grid paging. There is no
+browse, category, or search-result cap: all 535 categories and all 36,071 kaomoji remain
+reachable.
+
+Category ranking and raw-text scans are cooperative. Long work yields `Event.Continue`
+turns instead of exhausting the 5M event budget or silently returning a partial scan. The
+inline Root command remains a small preview (the host displays at most five items per
+provider); it does not limit the full list.
+
+## Checks
+
+Run the standalone CI checks (Blood check/lint for the generator and plugin, a clean rebuild,
+and a byte-for-byte WASM freshness check):
+
+```sh
+bash tools/ci.sh
+```
+
+Set `SWITCHBLADE=/path/to/switchblade` to also run official `ext validate`. GitHub Actions runs
+the same script on pull requests and pushes to `main`, using Blood `0.0.28`, LLD `23.1.8`, and
+Switchblade `0.1.20` on `macos-15`.
+
+## Layout
+
+```
+plugin.blood        the plugin (init/on/draw, search, clipboard)
+plugin.wasm         bundled official-ABI install artifact
+data.blood          generated dataset consts (do not edit)
+data/kaomoji.json   vendored upstream collection (MIT)
+data/keywords.tsv   English keyword enrichment (original)
+data/SOURCES.md     attribution
+tools/generate.blood  data/ → data.blood
+tools/build.sh      generate + build using the vendored official helper
+tools/ci.sh         standalone checks, lint, and WASM freshness
+.github/workflows/ci.yml  pull-request and main-branch CI
+vendor/switchblade/ official v0.1.20 guest ABI/build helper (MIT)
+```
