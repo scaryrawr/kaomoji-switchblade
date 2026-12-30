@@ -1,0 +1,24 @@
+schema = 2
+abi = 1
+slug = "kaomoji"
+title = "Kaomoji"
+version = "0.1.0"
+icon = "textformat"
+tint = "purple"
+wasm = "plugin.wasm"
+
+[capabilities]
+clipboard = "write"
+notify = true
+
+[[commands]]
+name = "open"
+title = "Kaomoji"
+mode = "view"
+keywords = ["kaomoji", "emoticon", "emote", "kaomoji", "smiley", "stamp", "face", "颜文字"]
+
+[[commands]]
+name = "search"
+title = "Search Kaomoji"
+mode = "inline"
+keywords = ["kaomoji", "emoticon", "emote", "kaomoji", "smiley", "颜文字"]

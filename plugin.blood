@@ -1,0 +1,654 @@
+/// Kaomoji search & paste plugin for Switchblade.
+///
+/// Data: `kaomoji_data` — generated from kaomojiya-collection (MIT, see data/SOURCES.md).
+/// The full view is a paged list. Each guest view contains at most PAGE_SIZE rows; a final
+/// `More` row requests the next page through the official action API. Raw-text searches use
+/// cooperative `Continue` turns so a long scan cannot exhaust one event's fuel budget or
+/// silently stop at an arbitrary hit count.
+namespace kaomoji
+
+priv const PAGE_SIZE: u64 = 20
+priv const INLINE_ITEMS: u64 = 5
+priv const SUMMARY_KEYWORDS: u64 = 4
+priv const SCAN_LINES_PER_TURN: u64 = 256
+priv const SCAN_FUEL_CHECK: u64 = 32
+priv const RANK_CATEGORIES_PER_TURN: u64 = 24
+priv const RANK_FUEL_CHECK: u64 = 4
+priv const FUEL_RESERVE: u64 = 400_000
+
+/// One dataset category: byte range into `kaomoji_data.TSV` plus its raw keyword string.
+pub struct Category {
+    pub slug: str
+    pub title: str
+    pub summary: str
+    pub keywords: str
+    pub start: u64
+    pub end: u64
+    pub count: u64
+}
+
+@derive(Copy)
+pub struct Scored {
+    pub score: u64
+    pub idx: u64
+    pub strong: bool
+    /// Exact whole-query slug matches outrank keyword-only matches with the same score.
+    pub slug_exact: bool
+}
+
+@derive(Copy)
+pub enum ResultKind {
+    Browse
+    Category
+    Ranked
+    Text
+}
+
+pub struct State {
+    pub cats: Vec<Category> = []
+    pub total: u64 = 0
+    pub ready: bool = false
+    pub inline: bool = false
+    pub query: str = ""
+    pub raw_query: str = ""
+    pub open_slug: str = ""
+    pub open_idx: u64 = 0
+    pub ranked: Vec<u64> = []
+    pub tokens: Vec<str> = []
+    pub rank_scored: Vec<Scored> = []
+    pub rank_scan_pos: u64 = 0
+    pub rank_active: bool = false
+    pub result_kind: ResultKind = .Browse
+    pub browse_pos: u64 = 0
+    pub rank_pos: u64 = 0
+    pub category_offset: u64 = 0
+    pub text_pos: u64 = 0
+    /// Number of items in finalized pages before the current page.
+    pub emitted: u64 = 0
+    /// Absolute offset of the cached guest page.
+    pub page_offset: u64 = 0
+    pub page_items: Vec<plugin.ListItem> = []
+    pub page_active: bool = false
+    pub page_final: bool = false
+    pub page_has_more: bool = false
+    pub page_loading: bool = false
+    pub scan_active: bool = false
+    pub scan_done: bool = false
+    /// Try raw text before weak-only category matches; restore those matches if no raw hit exists.
+    pub fallback_to_ranked: bool = false
+    /// Small Root inline preview; the full list is not capped by this preview size.
+    pub inline_items: Vec<plugin.ListItem> = []
+    pub error: str = ""
+}
+
+pub fn init(ctx: plugin.InitContext) -> State needs { plugin.Budget } {
+    let s = State {}
+    let slugs = kaomoji_data.SLUGS.lines()
+    let offs = kaomoji_data.OFFSETS.lines()
+    let cnts = kaomoji_data.COUNTS.lines()
+    let kws = kaomoji_data.KEYWORDS.lines()
+    let total_len = kaomoji_data.TSV.len()
+    for i in 0..slugs.len() {
+        if i >= offs.len() || i >= cnts.len() || i >= kws.len() { break }
+        let slug = slugs[i]
+        let start = std.text.parse_u64(offs[i]) ?? 0
+        let count = std.text.parse_u64(cnts[i]) ?? 0
+        // Blocks are separated by single "\n" bytes; the next start minus one ends this block.
+        let end = if i + 1 < offs.len() { (std.text.parse_u64(offs[i + 1]) ?? 0) - 1 } else { total_len }
+        if count == 0 || end <= start { continue }
+        let raw = keyword_raw(kws[i], slug)
+        s.cats.push(Category {
+            slug: slug.clone(),
+            title: pretty(slug),
+            summary: keyword_summary(raw),
+            keywords: raw,
+            start: start,
+            end: end,
+            count: count,
+        })
+        s.total += count
+    }
+    s.ready = true
+    match ctx.trigger {
+        .Command { arg, .. } if !arg.is_empty() => apply_query(mut s, arg),
+        .Inline { .. } => s.inline = true,
+        _ => start_page(mut s),
+    }
+    s
+}
+
+pub fn on(mut s: State, ev: plugin.Event)
+    needs { plugin.Clipboard, plugin.Notify, plugin.Budget }
+{
+    match ev {
+        .Query { text, composing } => {
+            if composing { return }
+            apply_query(mut s, text)
+        }
+        .Launch { trigger, .. } => {
+            match trigger {
+                .Command { arg, .. } if !arg.is_empty() => apply_query(mut s, arg),
+                .Inline { .. } => s.inline = true,
+                _ => (),
+            }
+        }
+        .Back => {
+            if !s.open_slug.is_empty() || !s.query.is_empty() {
+                s.open_slug = ""
+                s.query = ""
+                s.raw_query = ""
+                s.ranked = []
+                reset_page_state(mut s, .Browse)
+                start_page(mut s)
+            }
+            s.error = ""
+        }
+        .EndReached => advance_page(mut s),
+        .Continue => {
+            if s.rank_active {
+                continue_ranking(mut s)
+            } else if s.result_kind is .Text && s.page_active && !s.page_final {
+                scan_text_chunk(mut s)
+            }
+        }
+        .Action { id, item_id } => {
+            s.error = ""
+            if id == "more" {
+                advance_page(mut s)
+            } else if id == "open" {
+                let found: Option<u64> = .None
+                for i in 0..s.cats.len() {
+                    if s.cats[i].slug == item_id { found = .Some(i); break }
+                }
+                if found is .Some(i) {
+                    s.open_slug = item_id.clone()
+                    reset_page_state(mut s, .Category)
+                    s.open_idx = i
+                    start_page(mut s)
+                }
+            } else if id == "copy" {
+                match try plugin.Clipboard.copy(item_id) {
+                    .Ok(_) => plugin.Notify.toast("Copied ${preview(item_id, 24)}"),
+                    .Err(err) => s.error = err.message("Failed to copy kaomoji"),
+                }
+            } else if id == "paste" {
+                match try plugin.Clipboard.paste(item_id) {
+                    .Ok(_) => plugin.Notify.toast("Pasted ${preview(item_id, 24)}"),
+                    .Err(err) => s.error = err.message("Failed to paste kaomoji"),
+                }
+            }
+        }
+        .PasteDone { result } => {
+            match result {
+                .Ok(()) => (),
+                .Err(err) => s.error = err.message("Failed to paste kaomoji"),
+            }
+        }
+        _ => (),
+    }
+}
+
+pub fn draw(s: State) -> plugin.View {
+    if !s.ready {
+        return plugin.list(placeholder: "Loading kaomoji…", loading: true)
+    }
+    if s.inline { return draw_inline(s) }
+    draw_list(s)
+}
+
+priv fn draw_inline(s: State) -> plugin.View {
+    if s.query.is_empty() { return plugin.inline([]) }
+    plugin.inline(s.inline_items)
+}
+
+priv fn draw_list(s: State) -> plugin.View {
+    let placeholder = if s.query.is_empty() {
+        "Search ${grouped(s.total)} kaomoji…"
+    } else {
+        "Search kaomoji…"
+    }
+    let empty = if s.result_kind is .Browse {
+        plugin.empty("No categories", icon: "face.smiling")
+    } else {
+        plugin.empty("No kaomoji found",
+            icon: "magnifyingglass",
+            message: "Try happy, sad, cat, love, dance — or clear the query to browse categories.")
+    }
+    let items = s.page_items.clone()
+    if s.page_final && s.page_has_more {
+        let title: str = if s.result_kind is .Browse { "More categories" } else { "More kaomoji" }
+        items.push(plugin.item("__more__", title,
+            subtitle: "Load next page",
+            icon: "arrow.right",
+            actions: [plugin.action("more", "Load More", icon: "arrow.right")]))
+    }
+    plugin.list(
+        items: items,
+        placeholder: placeholder,
+        filter: .Plugin,
+        loading: s.page_loading || !s.page_active,
+        error: s.error.clone(),
+        empty: .Some(empty),
+        can_go_back: !(s.result_kind is .Browse),
+    )
+}
+
+/// Clear only paging cursors. Query/category identity lives in the other State fields.
+priv fn reset_page_state(mut s: State, kind: ResultKind) {
+    s.result_kind = kind
+    s.browse_pos = 0
+    s.rank_pos = 0
+    s.category_offset = 0
+    s.text_pos = 0
+    s.emitted = 0
+    s.page_offset = 0
+    s.page_items = []
+    s.page_active = false
+    s.page_final = false
+    s.page_has_more = false
+    s.page_loading = false
+    s.scan_active = false
+    s.scan_done = false
+    s.fallback_to_ranked = false
+    s.tokens = []
+    s.rank_scored = []
+    s.rank_scan_pos = 0
+    s.rank_active = false
+    s.inline_items = []
+}
+
+/// Start the cached page at the current absolute result offset.
+priv fn start_page(mut s: State) needs { plugin.Budget } {
+    s.page_offset = s.emitted
+    s.page_items = []
+    s.page_active = true
+    s.page_final = false
+    s.page_has_more = false
+    s.page_loading = false
+    match s.result_kind {
+        .Browse => fill_browse_page(mut s),
+        .Category => fill_category_page(mut s),
+        .Ranked => fill_ranked_page(mut s),
+        .Text => {
+            s.scan_active = true
+            scan_text_chunk(mut s)
+        },
+    }
+}
+
+priv fn start_next_page(mut s: State) needs { plugin.Budget } {
+    if !s.page_final || !s.page_has_more { return }
+    s.emitted += s.page_items.len()
+    start_page(mut s)
+}
+
+priv fn advance_page(mut s: State) needs { plugin.Budget } {
+    if s.result_kind is .Text && s.page_active && !s.page_final {
+        scan_text_chunk(mut s)
+        return
+    }
+    if s.page_final && s.page_has_more { start_next_page(mut s) }
+}
+
+priv fn finish_page(mut s: State, has_more: bool) {
+    s.page_final = true
+    s.page_has_more = has_more
+    s.page_loading = false
+    s.scan_active = false
+    sync_inline(mut s)
+}
+
+/// Root shows only a preview. The full view continues through every item in subsequent pages.
+priv fn sync_inline(mut s: State) {
+    if s.page_offset != 0 { return }
+    s.inline_items = []
+    for item in s.page_items.clone() {
+        if s.inline_items.len() >= INLINE_ITEMS { break }
+        s.inline_items.push(item.clone())
+    }
+}
+
+priv fn fill_browse_page(mut s: State) {
+    while s.browse_pos < s.cats.len() && s.page_items.len() < PAGE_SIZE {
+        let c = s.cats[s.browse_pos].clone()
+        s.page_items.push(plugin.item(c.slug, c.title,
+            subtitle: "${grouped(c.count)} kaomoji",
+            icon: "folder",
+            actions: [plugin.action("open", "Open Category", icon: "folder")]))
+        s.browse_pos += 1
+    }
+    finish_page(mut s, s.browse_pos < s.cats.len())
+}
+
+priv fn fill_category_page(mut s: State) {
+    if s.open_idx >= s.cats.len() {
+        finish_page(mut s, false)
+        return
+    }
+    let cat = s.cats[s.open_idx].clone()
+    let want = PAGE_SIZE - s.page_items.len()
+    let fetched = category_items_range(cat, s.category_offset, want)
+    let n = fetched.len()
+    for k in fetched {
+        s.page_items.push(kaomoji_list_item(k, category_subtitle(cat.title, cat.summary)))
+    }
+    s.category_offset += n
+    finish_page(mut s, n > 0 && s.category_offset < cat.count)
+}
+
+priv fn fill_ranked_page(mut s: State) {
+    while s.page_items.len() < PAGE_SIZE && s.rank_pos < s.ranked.len() {
+        let cat = s.cats[s.ranked[s.rank_pos]].clone()
+        let want = PAGE_SIZE - s.page_items.len()
+        let fetched = category_items_range(cat, s.category_offset, want)
+        let n = fetched.len()
+        if n == 0 {
+            s.rank_pos += 1
+            s.category_offset = 0
+            continue
+        }
+        for k in fetched {
+            s.page_items.push(kaomoji_list_item(k, category_subtitle(cat.title, cat.summary)))
+        }
+        s.category_offset += n
+        if n < want || s.category_offset >= cat.count {
+            s.rank_pos += 1
+            s.category_offset = 0
+        }
+    }
+    finish_page(mut s, s.rank_pos < s.ranked.len())
+}
+
+/// Short romaji slugs such as `n` are not useful display names; use their English keywords.
+priv fn category_subtitle(title: str, summary: str) -> str {
+    if title.len() <= 2 && summary.len() > 0 { summary.clone() }
+    else { title.clone() }
+}
+
+priv fn category_subtitle_for_slug(cats: Vec<Category>, slug: str) -> str {
+    if slug.len() > 2 { return pretty(slug) }
+    for cat in cats {
+        if cat.slug == slug { return category_subtitle(cat.title, cat.summary) }
+    }
+    pretty(slug)
+}
+
+priv fn kaomoji_list_item(k: str, subtitle: str) -> plugin.ListItem {
+    plugin.item(k, k,
+        subtitle: subtitle.clone(),
+        actions: [
+            plugin.action("paste", "Paste", icon: "doc.on.clipboard"),
+            plugin.action("copy", "Copy", icon: "doc.on.doc"),
+        ])
+}
+
+/// Start a cooperative ranking turn. The loading list is replaced when ranking completes.
+priv fn apply_query(mut s: State, raw: str) needs { plugin.Budget } {
+    s.query = std.text.lower(std.text.trim(raw))
+    s.raw_query = std.text.trim(raw).clone()
+    s.open_slug = ""
+    s.error = ""
+    s.ranked = []
+    reset_page_state(mut s, .Browse)
+    if s.query.is_empty() {
+        start_page(mut s)
+        return
+    }
+    s.tokens = tokenize(s.query)
+    begin_ranking(mut s)
+}
+
+priv fn begin_ranking(mut s: State) needs { plugin.Budget } {
+    s.result_kind = .Ranked
+    s.page_active = true
+    s.page_loading = true
+    s.page_has_more = true
+    s.page_final = false
+    s.page_items = []
+    s.page_offset = 0
+    s.rank_active = true
+    plugin.Budget.yield_now()
+}
+
+/// Score a bounded batch of categories. Strong matches win when present; otherwise the complete
+/// subsequence fallback is retained. No query turn scans all 535 categories at once.
+priv fn continue_ranking(mut s: State) needs { plugin.Budget } {
+    if !s.rank_active { return }
+    let end = std.num.min(s.rank_scan_pos + RANK_CATEGORIES_PER_TURN, s.cats.len())
+    while s.rank_scan_pos < end {
+        if s.rank_scan_pos > 0 && s.rank_scan_pos % RANK_FUEL_CHECK == 0 && plugin.Budget.remaining() < FUEL_RESERVE {
+            plugin.Budget.yield_now()
+            return
+        }
+        let cat = s.cats[s.rank_scan_pos].clone()
+        let full = cat_score(cat, s.tokens)
+        let strong = cat_score_strong(cat, s.tokens)
+        if full > 0 || strong > 0 {
+            s.rank_scored.push(Scored {
+                score: full + strong,
+                idx: s.rank_scan_pos,
+                strong: strong > 0,
+                slug_exact: cat.slug == s.query,
+            })
+        }
+        s.rank_scan_pos += 1
+    }
+    if s.rank_scan_pos < s.cats.len() {
+        plugin.Budget.yield_now()
+        return
+    }
+    s.rank_active = false
+    let any_strong = s.rank_scored.any(|sc: Scored| -> bool { sc.strong })
+    if any_strong {
+        let strong_scored: Vec<Scored> = []
+        for sc in s.rank_scored.clone() {
+            if sc.strong { strong_scored.push(sc) }
+        }
+        s.rank_scored = strong_scored
+    }
+    s.rank_scored.sort_by(|a: Scored, b: Scored| -> std.Ordering {
+        if a.slug_exact != b.slug_exact { if a.slug_exact { .Less } else { .Greater } }
+        else if a.score != b.score { if a.score > b.score { .Less } else { .Greater } }
+        else if a.idx != b.idx { if a.idx < b.idx { .Less } else { .Greater } }
+        else { .Equal }
+    })
+    for sc in s.rank_scored.clone() { s.ranked.push(sc.idx) }
+    s.rank_scored = []
+    s.tokens = []
+    if s.ranked.is_empty() {
+        reset_page_state(mut s, .Text)
+    } else if !any_strong {
+        // Weak subsequence matches should not hide an exact/raw art match. If the raw pass
+        // finds nothing, scan_text_chunk restores these ranked categories.
+        reset_page_state(mut s, .Text)
+        s.fallback_to_ranked = true
+    }
+    start_page(mut s)
+}
+
+/// Read up to `cap` kaomoji after `skip` dataset-order items in one category.
+priv fn category_items_range(cat: Category, skip: u64, cap: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if cap == 0 { return out }
+    let line_idx: u64 = 0
+    for line in kaomoji_data.TSV[cat.start..cat.end].lines() {
+        if line_idx < skip {
+            line_idx += 1
+            continue
+        }
+        if out.len() >= cap { break }
+        line_idx += 1
+        let tab = line.find("\t") catch { std.NotFound { .. } => line.len() }
+        if tab >= line.len() { continue }
+        let k = line[tab + 1..]
+        if !k.is_empty() { out.push(k.clone()) }
+    }
+    out
+}
+
+/// Scan a bounded chunk of the TSV. A full page is finalized; a budget/chunk boundary leaves the
+/// same page active and requests `Event.Continue`, so no matches are discarded.
+priv fn scan_text_chunk(mut s: State) needs { plugin.Budget } {
+    let tsv = kaomoji_data.TSV
+    let scanned: u64 = 0
+    while s.text_pos < tsv.len() && scanned < SCAN_LINES_PER_TURN && s.page_items.len() < PAGE_SIZE {
+        if scanned > 0 && scanned % SCAN_FUEL_CHECK == 0 && plugin.Budget.remaining() < FUEL_RESERVE {
+            s.page_loading = true
+            s.page_has_more = true
+            s.scan_active = true
+            plugin.Budget.yield_now()
+            sync_inline(mut s)
+            return
+        }
+        let start = s.text_pos
+        let end = start
+        while end < tsv.len() && tsv.byte(end) != '\n' { end += 1 }
+        let line = tsv[start..end]
+        s.text_pos = if end < tsv.len() { end + 1 } else { end }
+        scanned += 1
+        let tab = line.find("\t") catch { std.NotFound { .. } => line.len() }
+        if tab >= line.len() { continue }
+        let slug = line[..tab].clone()
+        let k = line[tab + 1..].clone()
+        if k.is_empty() { continue }
+        let matches = !s.raw_query.is_empty() && (k.contains(s.raw_query) || k.contains(s.query))
+        if matches { s.page_items.push(kaomoji_list_item(k, category_subtitle_for_slug(s.cats, slug))) }
+    }
+    if s.page_items.len() >= PAGE_SIZE {
+        let more = s.text_pos < tsv.len()
+        if !more { s.scan_done = true }
+        finish_page(mut s, more)
+        return
+    }
+    if s.text_pos >= tsv.len() {
+        s.scan_done = true
+        if s.fallback_to_ranked && s.emitted == 0 && s.page_items.is_empty() {
+            // No raw hit anywhere: return to the weak category ranking computed above.
+            reset_page_state(mut s, .Ranked)
+            start_page(mut s)
+            return
+        }
+        finish_page(mut s, false)
+        return
+    }
+    s.page_loading = true
+    s.page_has_more = true
+    s.scan_active = true
+    plugin.Budget.yield_now()
+    sync_inline(mut s)
+}
+
+/// Best strong score for one query token against a category's slug and keywords.
+priv fn cat_score_strong(cat: Category, tokens: Vec<str>) -> u64 {
+    let total: u64 = 0
+    for t in tokens {
+        total += match_score_strong(cat.slug, t)
+        total += match_score_strong(cat.keywords, t)
+    }
+    total
+}
+
+/// Fallback score over the enriched keywords, including ASCII subsequence matching for typos.
+/// Strong slug matches have already had their chance in the first pass.
+priv fn cat_score(cat: Category, tokens: Vec<str>) -> u64 {
+    let total: u64 = 0
+    for t in tokens {
+        total += match_score(cat.keywords, t)
+    }
+    total
+}
+
+priv fn match_score_strong(raw: str, token: str) -> u64 {
+    if raw.is_empty() || token.is_empty() { return 0 }
+    if raw == token || raw.starts_with("${token},") || raw.ends_with(",${token}") || raw.contains(",${token},") { return 100 }
+    if raw.starts_with(token) || raw.contains(",${token}") { return 80 }
+    if raw.contains(token) { return 60 }
+    0
+}
+
+priv fn match_score(raw: str, token: str) -> u64 {
+    let strong = match_score_strong(raw, token)
+    if strong > 0 { return strong }
+    if is_subsequence(token, raw) { return 30 }
+    0
+}
+
+/// ASCII-only subsequence test (typos like "hapyp" still find "happy").
+priv fn is_subsequence(needle: str, hay: str) -> bool {
+    if needle.len() < 3 { return false }
+    for i in 0..needle.len() {
+        if needle.byte(i) >= 0x80 { return false }
+    }
+    let ni: u64 = 0
+    for i in 0..hay.len() {
+        if ni >= needle.len() { return true }
+        if hay.byte(i) == needle.byte(ni) { ni += 1 }
+    }
+    ni >= needle.len()
+}
+
+priv fn tokenize(q: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in q.split(" ") {
+        let t = std.text.trim(part)
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+/// First few keywords of a raw list as a one-line subtitle.
+priv fn keyword_summary(raw: str) -> str {
+    let end = raw.len()
+    let n: u64 = 0
+    for i in 0..raw.len() {
+        if raw.byte(i) == ',' {
+            n += 1
+            if n >= SUMMARY_KEYWORDS { end = i; break }
+        }
+    }
+    let head = raw[..end].clone()
+    head.replace(",", ", ")
+}
+
+/// The keyword line for a slug, falling back to the slug itself when missing.
+priv fn keyword_raw(line: str, slug: str) -> str {
+    let tab = line.find("\t") catch { std.NotFound { .. } => 0 }
+    if tab + 1 >= line.len() { return slug.clone() }
+    line[tab + 1..].clone()
+}
+
+/// "smile" → "Smile"; "good-morning" → "Good morning".
+priv fn pretty(slug: str) -> str {
+    let spaced = slug.replace("-", " ")
+    if spaced.is_empty() { return spaced }
+    let b0 = spaced.byte(0)
+    if b0 < 'a' || b0 > 'z' { return spaced }
+    let bs: std.bytes.Bytes = std.bytes.Bytes.new()
+    bs.push_byte(b0 - 32)
+    bs.push_str(spaced[1..])
+    bs.to_str() ?? spaced
+}
+
+/// 36071 → "36,071".
+priv fn grouped(n: u64) -> str {
+    if n < 1000 { return "${n}" }
+    let head = grouped(n / 1000)
+    let tail = "${n % 1000}"
+    let padded: str = ""
+    for _ in 0..(3 - tail.len()) { padded.push("0") }
+    padded.push(tail)
+    let out = head
+    out.push(",")
+    out.push(padded)
+    out
+}
+
+/// Truncate to at most `max` bytes on a character boundary, for toasts.
+priv fn preview(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let end = text.floor_char_boundary(max)
+    let out: str = ""
+    out.push(text[..end])
+    out.push("…")
+    out
+}
