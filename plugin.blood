@@ -10,9 +10,8 @@ namespace kaomoji
 priv const PAGE_SIZE: u64 = 20
 priv const INLINE_ITEMS: u64 = 5
 priv const SUMMARY_KEYWORDS: u64 = 4
-priv const SCAN_LINES_PER_TURN: u64 = 256
-priv const SCAN_FUEL_CHECK: u64 = 32
-priv const RANK_CATEGORIES_PER_TURN: u64 = 24
+priv const SCAN_CHUNK_BYTES: u64 = 131_072
+priv const RANK_CATEGORIES_PER_TURN: u64 = 128
 priv const RANK_FUEL_CHECK: u64 = 4
 priv const FUEL_RESERVE: u64 = 400_000
 
@@ -50,7 +49,8 @@ pub struct State {
     pub ready: bool = false
     pub inline: bool = false
     pub query: str = ""
-    pub raw_query: str = ""
+    /// ASCII-lowercased trimmed query for the offset-aligned lowercase search index.
+    pub text_query: str = ""
     pub open_slug: str = ""
     pub open_idx: u64 = 0
     pub ranked: Vec<u64> = []
@@ -136,7 +136,7 @@ pub fn on(mut s: State, ev: plugin.Event)
             if !s.open_slug.is_empty() || !s.query.is_empty() {
                 s.open_slug = ""
                 s.query = ""
-                s.raw_query = ""
+                s.text_query = ""
                 s.ranked = []
                 reset_page_state(mut s, .Browse)
                 start_page(mut s)
@@ -198,7 +198,10 @@ pub fn draw(s: State) -> plugin.View {
 
 priv fn draw_inline(s: State) -> plugin.View {
     if s.query.is_empty() { return plugin.inline([]) }
-    plugin.inline(s.inline_items)
+    plugin.inline(
+        s.inline_items,
+        loading: s.rank_active || s.page_loading,
+    )
 }
 
 priv fn draw_list(s: State) -> plugin.View {
@@ -378,14 +381,14 @@ priv fn kaomoji_list_item(k: str, subtitle: str) -> plugin.ListItem {
         subtitle: subtitle.clone(),
         actions: [
             plugin.action("paste", "Paste", icon: "doc.on.clipboard"),
-            plugin.action("copy", "Copy", icon: "doc.on.doc"),
+            plugin.action("copy", "Copy", icon: "doc.on.doc", shortcut: "primary+c"),
         ])
 }
 
 /// Start a cooperative ranking turn. The loading list is replaced when ranking completes.
 priv fn apply_query(mut s: State, raw: str) needs { plugin.Budget } {
     s.query = std.text.lower(std.text.trim(raw))
-    s.raw_query = std.text.trim(raw).clone()
+    s.text_query = std.text.ascii_lower_str(std.text.trim(raw))
     s.open_slug = ""
     s.error = ""
     s.ranked = []
@@ -486,13 +489,19 @@ priv fn category_items_range(cat: Category, skip: u64, cap: u64) -> Vec<str> {
     out
 }
 
-/// Scan a bounded chunk of the TSV. A full page is finalized; a budget/chunk boundary leaves the
-/// same page active and requests `Event.Continue`, so no matches are discarded.
+/// Scan a bounded byte window of the prebuilt lowercase index. `find_from` jumps directly
+/// between candidate lines instead of touching every line in the window, while the offset-
+/// aligned TSV supplies the original-cased kaomoji and slug. A full page is finalized; a
+/// window or fuel boundary leaves the page active and requests `Event.Continue`.
 priv fn scan_text_chunk(mut s: State) needs { plugin.Budget } {
+    if s.text_query.is_empty() {
+        finish_page(mut s, false)
+        return
+    }
     let tsv = kaomoji_data.TSV
-    let scanned: u64 = 0
-    while s.text_pos < tsv.len() && scanned < SCAN_LINES_PER_TURN && s.page_items.len() < PAGE_SIZE {
-        if scanned > 0 && scanned % SCAN_FUEL_CHECK == 0 && plugin.Budget.remaining() < FUEL_RESERVE {
+    let search = kaomoji_data.SEARCH_TSV
+    while s.text_pos < search.len() && s.page_items.len() < PAGE_SIZE {
+        if plugin.Budget.remaining() < FUEL_RESERVE {
             s.page_loading = true
             s.page_has_more = true
             s.scan_active = true
@@ -500,27 +509,60 @@ priv fn scan_text_chunk(mut s: State) needs { plugin.Budget } {
             sync_inline(mut s)
             return
         }
-        let start = s.text_pos
-        let end = start
-        while end < tsv.len() && tsv.byte(end) != '\n' { end += 1 }
-        let line = tsv[start..end]
-        s.text_pos = if end < tsv.len() { end + 1 } else { end }
-        scanned += 1
-        let tab = line.find("\t") catch { std.NotFound { .. } => line.len() }
-        if tab >= line.len() { continue }
-        let slug = line[..tab].clone()
-        let k = line[tab + 1..].clone()
-        if k.is_empty() { continue }
-        let matches = !s.raw_query.is_empty() && (k.contains(s.raw_query) || k.contains(s.query))
-        if matches { s.page_items.push(kaomoji_list_item(k, category_subtitle_for_slug(s.cats, slug))) }
+        let pos = s.text_pos
+        let mut_end = std.num.min(pos + SCAN_CHUNK_BYTES, search.len())
+        while mut_end < search.len() && search.byte(mut_end) != '\n' { mut_end += 1 }
+        if mut_end < search.len() { mut_end += 1 }
+        let chunk_end = mut_end
+        let chunk = search[pos..chunk_end]
+        let search_from: u64 = 0
+        while s.page_items.len() < PAGE_SIZE && search_from < chunk.len() {
+            let off = chunk.find_from(s.text_query, search_from) catch { std.NotFound { .. } => chunk.len() }
+            if off >= chunk.len() { break }
+            let abs = pos + off
+            let line_start = abs
+            while line_start > pos && search.byte(line_start - 1) != '\n' { line_start -= 1 }
+            let line_end = abs
+            while line_end < search.len() && search.byte(line_end) != '\n' { line_end += 1 }
+            let line_lower = search[line_start..line_end]
+            let tab = line_lower.find("\t") catch { std.NotFound { .. } => line_lower.len() }
+            if tab >= line_lower.len() {
+                let next_pos = if line_end < search.len() { line_end + 1 } else { line_end }
+                let next_rel = next_pos - pos
+                if next_rel >= chunk.len() {
+                    s.text_pos = chunk_end
+                    break
+                }
+                search_from = next_rel
+                continue
+            }
+            if abs <= line_start + tab {
+                // Hit was in the lowercase slug, not the kaomoji itself; keep looking in this line.
+                search_from = off + 1
+                continue
+            }
+            let line = tsv[line_start..line_end]
+            let slug = line[..tab].clone()
+            let k = line[tab + 1..].clone()
+            if !k.is_empty() {
+                s.page_items.push(kaomoji_list_item(k, category_subtitle_for_slug(s.cats, slug)))
+            }
+            let next_pos = if line_end < search.len() { line_end + 1 } else { line_end }
+            s.text_pos = next_pos
+            let next_rel = next_pos - pos
+            if next_rel >= chunk.len() { break }
+            search_from = next_rel
+        }
+        if s.page_items.len() >= PAGE_SIZE { break }
+        if s.text_pos < chunk_end { s.text_pos = chunk_end }
     }
     if s.page_items.len() >= PAGE_SIZE {
-        let more = s.text_pos < tsv.len()
+        let more = s.text_pos < search.len()
         if !more { s.scan_done = true }
         finish_page(mut s, more)
         return
     }
-    if s.text_pos >= tsv.len() {
+    if s.text_pos >= search.len() {
         s.scan_done = true
         if s.fallback_to_ranked && s.emitted == 0 && s.page_items.is_empty() {
             // No raw hit anywhere: return to the weak category ranking computed above.

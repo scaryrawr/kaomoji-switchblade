@@ -8,6 +8,9 @@
 ///   parsed once at plugin init.
 /// - `TSV`: the whole dataset as `slug\tkaomoji` lines. The plugin slices per-category
 ///   byte ranges out of it, so init never touches the big blob.
+/// - `SEARCH_TSV`: an ASCII-lowercased copy of `TSV` with identical byte offsets, built once
+///   here so raw-text searches can `find_from` lowercase bytes and slice the original-cased
+///   kaomoji and slug from `TSV` without scanning every line.
 ///
 /// Kaomoji are HTML-entity-unescaped (`&gt;` etc.), whitespace-sanitized (tabs/newlines
 /// become spaces), and globally de-duplicated keeping first occurrence.
@@ -70,6 +73,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio }
         count_lines: count_lines,
         keyword_block: keyword_block,
         tsv: tsv,
+        search_tsv: ascii_lower(tsv),
     })
     std.sys.Fs.write("data.blood", std.bytes.of_str(out))?
     std.sys.Stdio.write_out("generate: $cats categories, $kept kaomoji kept, $skipped_dup duplicates dropped\n")?
@@ -147,6 +151,17 @@ priv fn build_keyword_block(slug_lines: str, keywords: Map<str, str>) -> str {
     out
 }
 
+/// ASCII-lowercase bytes `A`–`Z`, preserving UTF-8 and exact byte length so the search index
+/// stays offset-aligned with `TSV`.
+priv fn ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? s.clone()
+}
+
 /// Escape a string into a Blood `"…"` literal (byte-safe: UTF-8 passes through).
 priv fn escape_literal(s: str) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -176,6 +191,7 @@ priv struct DataOutput {
     count_lines: str
     keyword_block: str
     tsv: str
+    search_tsv: str
 }
 
 priv fn render_data(data: DataOutput) -> str {
@@ -187,6 +203,7 @@ priv fn render_data(data: DataOutput) -> str {
     out.push("pub const OFFSETS: str = ${escape_literal(data.offset_lines)}\n\n")
     out.push("pub const COUNTS: str = ${escape_literal(data.count_lines)}\n\n")
     out.push("pub const KEYWORDS: str = ${escape_literal(data.keyword_block)}\n\n")
-    out.push("pub const TSV: str = ${escape_literal(data.tsv)}\n")
+    out.push("pub const TSV: str = ${escape_literal(data.tsv)}\n\n")
+    out.push("pub const SEARCH_TSV: str = ${escape_literal(data.search_tsv)}\n")
     out
 }
