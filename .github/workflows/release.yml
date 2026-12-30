@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       BLOOD_CPU: generic
@@ -22,7 +22,7 @@ jobs:
       - name: Verify toolchain
         run: |
           blood --version
-          wasm-ld --version | grep '23.1.8'
+          wasm-ld --version | grep -F 'LLD 23.1.8'
           switchblade --version
 
       - name: Blood checks, lint, and WASM freshness

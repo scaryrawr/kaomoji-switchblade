@@ -8,27 +8,45 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        archive="blood-0.0.28-macos-arm64.tar.gz"
+        archive="blood-0.0.28-linux-x86_64.tar.gz"
         curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.28/$archive" -o "$RUNNER_TEMP/$archive"
         curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.28/SHA256SUMS.txt" -o "$RUNNER_TEMP/SHA256SUMS.txt"
-        (cd "$RUNNER_TEMP" && grep "  $archive\$" SHA256SUMS.txt | shasum -a 256 -c -)
+        (cd "$RUNNER_TEMP" && grep "  $archive\$" SHA256SUMS.txt | sha256sum -c -)
         mkdir -p "$RUNNER_TEMP/blood"
         tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/blood"
         echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+        "$RUNNER_TEMP/blood/blood" --version
 
     - name: Install LLD 23.1.8
       shell: bash
       run: |
         set -euo pipefail
-        brew list lld@23 >/dev/null 2>&1 || brew install lld@23
-        echo "$(brew --prefix lld@23)/bin" >> "$GITHUB_PATH"
+        sudo install -d -m 0755 /usr/share/keyrings
+        curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor | sudo tee /usr/share/keyrings/llvm-snapshot.gpg >/dev/null
+        echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+        sudo apt-get update -qq
+        sudo apt-get install -y --no-install-recommends lld-23
+        wasm_ld="$(command -v wasm-ld-23 || true)"
+        if [ -z "$wasm_ld" ]; then
+            wasm_ld="$(ls /usr/lib/llvm-23/bin/wasm-ld)"
+        fi
+        mkdir -p "$RUNNER_TEMP/bin"
+        ln -sf "$wasm_ld" "$RUNNER_TEMP/bin/wasm-ld"
+        echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+        "$RUNNER_TEMP/bin/wasm-ld" --version | grep -F 'LLD 23.1.8'
 
     - name: Install Switchblade 0.1.20
       shell: bash
       run: |
         set -euo pipefail
-        archive="Switchblade-0.1.20-macos-arm64.zip"
-        curl -fsSL "https://github.com/anomalyco/switchblade/releases/download/v0.1.20/$archive" -o "$RUNNER_TEMP/$archive"
-        echo "86aee2078d2d7ceb088c3bb1ec77c5e04f1c8b8e83bd0fbd1a86d09565e4fbe8  $RUNNER_TEMP/$archive" | shasum -a 256 -c -
-        unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP/switchblade"
-        echo "$RUNNER_TEMP/switchblade/Switchblade.app/Contents/MacOS" >> "$GITHUB_PATH"
+        sudo apt-get install -y --no-install-recommends \
+            libcairo2 libfontconfig1 libfreetype6 libharfbuzz0b libpng16-16t64 \
+            libwayland-client0 libxcb1 libxkbcommon0
+        mkdir -p "$RUNNER_TEMP/switchblade-bin"
+        binary="$RUNNER_TEMP/switchblade-bin/switchblade"
+        curl -fsSL "https://github.com/anomalyco/switchblade/releases/download/v0.1.20/switchblade-0.1.20-linux-x64" -o "$binary"
+        echo "e5d4efcb3c25cd93a48c003b33c55bed78f9b6d0042f0abc2b94740597186c0d  $binary" | sha256sum -c -
+        chmod +x "$binary"
+        echo "$RUNNER_TEMP/switchblade-bin" >> "$GITHUB_PATH"
+        "$binary" --version

@@ -75,13 +75,13 @@ bash tools/ci.sh
 
 Set `SWITCHBLADE=/path/to/switchblade` to also run official `ext validate`. GitHub Actions runs
 the same script on pull requests and pushes to `main`, using Blood `0.0.28`, LLD `23.1.8`, and
-Switchblade `0.1.20` on `macos-15`.
+Switchblade `0.1.20` on Ubuntu 24.04 (`ubuntu-24.04`).
 
 ## Releases
 
 The `github:` install source reads `switchblade.toml` and the wasm named in it from the release
-assets. Pushing a `v*` tag runs the full checks and publishes a release with exactly those two
-assets (`switchblade.toml`, `plugin.wasm`). Pin a version with
+assets. Pushing a `v*` tag runs the full checks on Linux and publishes a release with exactly
+those two assets (`switchblade.toml`, `plugin.wasm`). Pin a version with
 `switchblade ext install github:scaryrawr/kaomoji-switchblade@v0.1.0`.
 
 ## Layout
