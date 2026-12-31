@@ -73,7 +73,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio }
         count_lines: count_lines,
         keyword_block: keyword_block,
         tsv: tsv,
-        search_tsv: ascii_lower(tsv),
+        search_tsv: std.text.ascii_lower_str(tsv),
     })
     std.sys.Fs.write("data.blood", std.bytes.of_str(out))?
     std.sys.Stdio.write_out("generate: $cats categories, $kept kaomoji kept, $skipped_dup duplicates dropped\n")?
@@ -149,17 +149,6 @@ priv fn build_keyword_block(slug_lines: str, keywords: Map<str, str>) -> str {
         push_line(mut out, "${slug}\t$kws")
     }
     out
-}
-
-/// ASCII-lowercase bytes `A`–`Z`, preserving UTF-8 and exact byte length so the search index
-/// stays offset-aligned with `TSV`.
-priv fn ascii_lower(s: str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
-    }
-    out.to_str() ?? s.clone()
 }
 
 /// Escape a string into a Blood `"…"` literal (byte-safe: UTF-8 passes through).
