@@ -15,10 +15,10 @@ notify = true
 name = "open"
 title = "Kaomoji"
 mode = "view"
-keywords = ["kaomoji", "emoticon", "emote", "kaomoji", "smiley", "stamp", "face", "颜文字"]
+keywords = ["kaomoji", "emoticon", "emote", "smiley", "stamp", "face", "颜文字"]
 
 [[commands]]
 name = "search"
 title = "Search Kaomoji"
 mode = "inline"
-keywords = ["kaomoji", "emoticon", "emote", "kaomoji", "smiley", "颜文字"]
+keywords = ["kaomoji", "emoticon", "emote", "smiley", "颜文字"]
