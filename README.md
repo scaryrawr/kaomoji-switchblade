@@ -9,7 +9,8 @@ categories.
 
 1. Summon the Switchblade launcher and run **Kaomoji**.
 2. Type an emotion or theme — `sad`, `cat`, `jealous`, `owo`, `T_T`, …
-3. Pick a face, press **Return** to paste it into the frontmost app (or **Copy**).
+3. Browse the matching faces in the grid. Choose **More kaomoji** to load the next page.
+4. Pick a face, press **Return** to paste it into the frontmost app (or **Copy**).
 
 A **Search Kaomoji** command is also available inline in Root: top matches appear as you
 type. Search works in plain English — the collection's romaji names (`akubi` → sigh/yawn,

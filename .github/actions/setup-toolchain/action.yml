@@ -36,7 +36,7 @@ runs:
         echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
         "$RUNNER_TEMP/bin/wasm-ld" --version | grep -F 'LLD 23.1.8'
 
-    - name: Install Switchblade 0.1.22
+    - name: Install Switchblade 0.1.30
       shell: bash
       run: |
         set -euo pipefail
@@ -45,8 +45,8 @@ runs:
             libwayland-client0 libxcb1 libxkbcommon0
         mkdir -p "$RUNNER_TEMP/switchblade-bin"
         binary="$RUNNER_TEMP/switchblade-bin/switchblade"
-        curl -fsSL "https://github.com/anomalyco/switchblade/releases/download/v0.1.22/switchblade-0.1.22-linux-x64" -o "$binary"
-        echo "b3ab57698ed66d39fcf4e204687bbd60fef18cf2a4db352e3c045af816e33b21  $binary" | sha256sum -c -
+        curl -fsSL "https://github.com/anomalyco/switchblade/releases/download/v0.1.30/switchblade-0.1.30-linux-x64" -o "$binary"
+        echo "3efcdc200f88120f89c6fead198a186683e39da998c134753afd8aea01c7b023  $binary" | sha256sum -c -
         chmod +x "$binary"
         echo "$RUNNER_TEMP/switchblade-bin" >> "$GITHUB_PATH"
         "$binary" --version

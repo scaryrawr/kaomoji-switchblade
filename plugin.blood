@@ -1,13 +1,17 @@
 /// Kaomoji search & paste plugin for Switchblade.
 ///
 /// Data: `kaomoji_data` — generated from kaomojiya-collection (MIT, see data/SOURCES.md).
-/// The full view is a paged list. Each guest view contains at most PAGE_SIZE rows; a final
-/// `More` row requests the next page through the official action API. Raw-text searches use
-/// cooperative `Continue` turns so a long scan cannot exhaust one event's fuel budget or
-/// silently stop at an arbitrary hit count.
+/// Categories use a paged list; kaomoji results use a paged grid sized so the final `More`
+/// tile fills the fourth visible row. The `More` tile requests the next page through the
+/// official action API, because released hosted grids have no `EndReached` paging. Raw-text
+/// searches use cooperative `Continue` turns so a long scan cannot exhaust one event's fuel
+/// budget or silently stop at an arbitrary hit count.
 namespace kaomoji
 
-priv const PAGE_SIZE: u64 = 20
+priv const LIST_PAGE_SIZE: u64 = 20
+/// 19 kaomoji plus the `More` tile fit exactly in four rows of five.
+priv const GRID_PAGE_SIZE: u64 = 19
+priv const GRID_COLUMNS: u8 = 5
 priv const INLINE_ITEMS: u64 = 5
 priv const SUMMARY_KEYWORDS: u64 = 4
 priv const SCAN_CHUNK_BYTES: u64 = 131_072
@@ -72,6 +76,10 @@ pub struct State {
     pub page_final: bool = false
     pub page_has_more: bool = false
     pub page_loading: bool = false
+    /// Explicitly selected grid tile, so a new page can focus its first kaomoji.
+    pub grid_selected: str = ""
+    /// Move selection to the first tile once the next page produces results.
+    pub grid_focus_top: bool = false
     pub scan_active: bool = false
     pub scan_done: bool = false
     /// Try raw text before weak-only category matches; restore those matches if no raw hit exists.
@@ -139,11 +147,20 @@ pub fn on(mut s: State, ev: plugin.Event)
                 s.text_query = ""
                 s.ranked = []
                 reset_page_state(mut s, .Browse)
+                s.grid_selected = ""
+                s.grid_focus_top = true
                 start_page(mut s)
             }
             s.error = ""
         }
-        .EndReached => advance_page(mut s),
+        .Select { id } => {
+            s.grid_selected = id.clone()
+        }
+        .EndReached => {
+            s.grid_selected = ""
+            s.grid_focus_top = true
+            advance_page(mut s)
+        }
         .Continue => {
             if s.rank_active {
                 continue_ranking(mut s)
@@ -154,6 +171,8 @@ pub fn on(mut s: State, ev: plugin.Event)
         .Action { id, item_id } => {
             s.error = ""
             if id == "more" {
+                s.grid_selected = ""
+                s.grid_focus_top = true
                 advance_page(mut s)
             } else if id == "open" {
                 let found: Option<u64> = .None
@@ -164,6 +183,8 @@ pub fn on(mut s: State, ev: plugin.Event)
                     s.open_slug = item_id.clone()
                     reset_page_state(mut s, .Category)
                     s.open_idx = i
+                    s.grid_selected = ""
+                    s.grid_focus_top = true
                     start_page(mut s)
                 }
             } else if id == "copy" {
@@ -193,7 +214,7 @@ pub fn draw(s: State) -> plugin.View {
         return plugin.list(placeholder: "Loading kaomoji…", loading: true)
     }
     if s.inline { return draw_inline(s) }
-    draw_list(s)
+    if s.result_kind is .Browse { draw_list(s) } else { draw_grid(s) }
 }
 
 priv fn draw_inline(s: State) -> plugin.View {
@@ -233,6 +254,45 @@ priv fn draw_list(s: State) -> plugin.View {
         error: s.error.clone(),
         empty: .Some(empty),
         can_go_back: !(s.result_kind is .Browse),
+    )
+}
+
+priv fn draw_grid(s: State) -> plugin.View {
+    let placeholder = if s.query.is_empty() {
+        "Search ${grouped(s.total)} kaomoji…"
+    } else {
+        "Search kaomoji…"
+    }
+    let empty = plugin.empty("No kaomoji found",
+        icon: "magnifyingglass",
+        message: "Try happy, sad, cat, love, dance — or clear the query to browse categories.")
+    let items: Vec<plugin.GridItem> = []
+    for it in s.page_items.clone() {
+        let owned = it.clone()
+        items.push(plugin.grid_item(owned.id,
+            title: owned.title.clone(),
+            subtitle: owned.subtitle.clone(),
+            actions: owned.actions.clone()))
+    }
+    if s.page_final && s.page_has_more {
+        // Released hosts do not send `EndReached` for grids, so make paging a normal tile.
+        items.push(plugin.grid_item("__more__",
+            title: "More kaomoji",
+            subtitle: "Load next page",
+            icon: "arrow.right",
+            actions: [plugin.action("more", "Load More", icon: "arrow.right")]))
+    }
+    let selected: Option<str> = if s.grid_selected.is_empty() { .None } else { .Some(s.grid_selected.clone()) }
+    plugin.grid(
+        items: items,
+        placeholder: placeholder,
+        filter: .Plugin,
+        loading: s.page_loading || !s.page_active,
+        error: s.error.clone(),
+        columns: GRID_COLUMNS,
+        selected: selected,
+        empty: .Some(empty),
+        can_go_back: true,
     )
 }
 
@@ -298,6 +358,10 @@ priv fn finish_page(mut s: State, has_more: bool) {
     s.page_has_more = has_more
     s.page_loading = false
     s.scan_active = false
+    if s.grid_focus_top && !s.page_items.is_empty() {
+        s.grid_selected = s.page_items[0].id.clone()
+        s.grid_focus_top = false
+    }
     sync_inline(mut s)
 }
 
@@ -312,7 +376,7 @@ priv fn sync_inline(mut s: State) {
 }
 
 priv fn fill_browse_page(mut s: State) {
-    while s.browse_pos < s.cats.len() && s.page_items.len() < PAGE_SIZE {
+    while s.browse_pos < s.cats.len() && s.page_items.len() < LIST_PAGE_SIZE {
         let c = s.cats[s.browse_pos].clone()
         s.page_items.push(plugin.item(c.slug, c.title,
             subtitle: "${grouped(c.count)} kaomoji",
@@ -329,7 +393,7 @@ priv fn fill_category_page(mut s: State) {
         return
     }
     let cat = s.cats[s.open_idx].clone()
-    let want = PAGE_SIZE - s.page_items.len()
+    let want = GRID_PAGE_SIZE - s.page_items.len()
     let fetched = category_items_range(cat, s.category_offset, want)
     let n = fetched.len()
     for k in fetched {
@@ -340,9 +404,9 @@ priv fn fill_category_page(mut s: State) {
 }
 
 priv fn fill_ranked_page(mut s: State) {
-    while s.page_items.len() < PAGE_SIZE && s.rank_pos < s.ranked.len() {
+    while s.page_items.len() < GRID_PAGE_SIZE && s.rank_pos < s.ranked.len() {
         let cat = s.cats[s.ranked[s.rank_pos]].clone()
-        let want = PAGE_SIZE - s.page_items.len()
+        let want = GRID_PAGE_SIZE - s.page_items.len()
         let fetched = category_items_range(cat, s.category_offset, want)
         let n = fetched.len()
         if n == 0 {
@@ -393,6 +457,8 @@ priv fn apply_query(mut s: State, raw: str) needs { plugin.Budget } {
     s.error = ""
     s.ranked = []
     reset_page_state(mut s, .Browse)
+    s.grid_selected = ""
+    s.grid_focus_top = true
     if s.query.is_empty() {
         start_page(mut s)
         return
@@ -500,7 +566,7 @@ priv fn scan_text_chunk(mut s: State) needs { plugin.Budget } {
     }
     let tsv = kaomoji_data.TSV
     let search = kaomoji_data.SEARCH_TSV
-    while s.text_pos < search.len() && s.page_items.len() < PAGE_SIZE {
+    while s.text_pos < search.len() && s.page_items.len() < GRID_PAGE_SIZE {
         if plugin.Budget.remaining() < FUEL_RESERVE {
             s.page_loading = true
             s.page_has_more = true
@@ -516,7 +582,7 @@ priv fn scan_text_chunk(mut s: State) needs { plugin.Budget } {
         let chunk_end = mut_end
         let chunk = search[pos..chunk_end]
         let search_from: u64 = 0
-        while s.page_items.len() < PAGE_SIZE && search_from < chunk.len() {
+        while s.page_items.len() < GRID_PAGE_SIZE && search_from < chunk.len() {
             let off = chunk.find_from(s.text_query, search_from) catch { std.NotFound { .. } => chunk.len() }
             if off >= chunk.len() { break }
             let abs = pos + off
@@ -553,10 +619,10 @@ priv fn scan_text_chunk(mut s: State) needs { plugin.Budget } {
             if next_rel >= chunk.len() { break }
             search_from = next_rel
         }
-        if s.page_items.len() >= PAGE_SIZE { break }
+        if s.page_items.len() >= GRID_PAGE_SIZE { break }
         if s.text_pos < chunk_end { s.text_pos = chunk_end }
     }
-    if s.page_items.len() >= PAGE_SIZE {
+    if s.page_items.len() >= GRID_PAGE_SIZE {
         let more = s.text_pos < search.len()
         if !more { s.scan_done = true }
         finish_page(mut s, more)

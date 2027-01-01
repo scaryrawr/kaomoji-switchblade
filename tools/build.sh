@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build kaomoji plugin.wasm using the vendored official Switchblade v0.1.22
+# Build kaomoji plugin.wasm using the vendored official Switchblade v0.1.30
 # guest ABI and build helper. No Switchblade source checkout is required.
 set -eu
 cd "$(dirname "$0")/.."
