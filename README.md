@@ -26,7 +26,7 @@ switchblade ext install github:scaryrawr/kaomoji-switchblade --yes
 To pin a version, append the tag:
 
 ```sh
-switchblade ext install github:scaryrawr/kaomoji-switchblade@v0.1.1
+switchblade ext install github:scaryrawr/kaomoji-switchblade@v0.1.2
 ```
 
 ## Develop
