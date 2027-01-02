@@ -80,8 +80,6 @@ pub struct State {
     pub grid_selected: str = ""
     /// Move selection to the first tile once the next page produces results.
     pub grid_focus_top: bool = false
-    pub scan_active: bool = false
-    pub scan_done: bool = false
     /// Try raw text before weak-only category matches; restore those matches if no raw hit exists.
     pub fallback_to_ranked: bool = false
     /// Small Root inline preview; the full list is not capped by this preview size.
@@ -231,17 +229,10 @@ priv fn draw_list(s: State) -> plugin.View {
     } else {
         "Search kaomoji…"
     }
-    let empty = if s.result_kind is .Browse {
-        plugin.empty("No categories", icon: "face.smiling")
-    } else {
-        plugin.empty("No kaomoji found",
-            icon: "magnifyingglass",
-            message: "Try happy, sad, cat, love, dance — or clear the query to browse categories.")
-    }
+    let empty = plugin.empty("No categories", icon: "face.smiling")
     let items = s.page_items.clone()
     if s.page_final && s.page_has_more {
-        let title: str = if s.result_kind is .Browse { "More categories" } else { "More kaomoji" }
-        items.push(plugin.item("__more__", title,
+        items.push(plugin.item("__more__", "More categories",
             subtitle: "Load next page",
             icon: "arrow.right",
             actions: [plugin.action("more", "Load More", icon: "arrow.right")]))
@@ -253,7 +244,7 @@ priv fn draw_list(s: State) -> plugin.View {
         loading: s.page_loading || !s.page_active,
         error: s.error.clone(),
         empty: .Some(empty),
-        can_go_back: !(s.result_kind is .Browse),
+        can_go_back: false,
     )
 }
 
@@ -310,8 +301,6 @@ priv fn reset_page_state(mut s: State, kind: ResultKind) {
     s.page_final = false
     s.page_has_more = false
     s.page_loading = false
-    s.scan_active = false
-    s.scan_done = false
     s.fallback_to_ranked = false
     s.tokens = []
     s.rank_scored = []
@@ -332,10 +321,7 @@ priv fn start_page(mut s: State) needs { plugin.Budget } {
         .Browse => fill_browse_page(mut s),
         .Category => fill_category_page(mut s),
         .Ranked => fill_ranked_page(mut s),
-        .Text => {
-            s.scan_active = true
-            scan_text_chunk(mut s)
-        },
+        .Text => scan_text_chunk(mut s),
     }
 }
 
@@ -357,7 +343,6 @@ priv fn finish_page(mut s: State, has_more: bool) {
     s.page_final = true
     s.page_has_more = has_more
     s.page_loading = false
-    s.scan_active = false
     if s.grid_focus_top && !s.page_items.is_empty() {
         s.grid_selected = s.page_items[0].id.clone()
         s.grid_focus_top = false
@@ -570,7 +555,6 @@ priv fn scan_text_chunk(mut s: State) needs { plugin.Budget } {
         if plugin.Budget.remaining() < FUEL_RESERVE {
             s.page_loading = true
             s.page_has_more = true
-            s.scan_active = true
             plugin.Budget.yield_now()
             sync_inline(mut s)
             return
@@ -624,12 +608,10 @@ priv fn scan_text_chunk(mut s: State) needs { plugin.Budget } {
     }
     if s.page_items.len() >= GRID_PAGE_SIZE {
         let more = s.text_pos < search.len()
-        if !more { s.scan_done = true }
         finish_page(mut s, more)
         return
     }
     if s.text_pos >= search.len() {
-        s.scan_done = true
         if s.fallback_to_ranked && s.emitted == 0 && s.page_items.is_empty() {
             // No raw hit anywhere: return to the weak category ranking computed above.
             reset_page_state(mut s, .Ranked)
@@ -641,7 +623,6 @@ priv fn scan_text_chunk(mut s: State) needs { plugin.Budget } {
     }
     s.page_loading = true
     s.page_has_more = true
-    s.scan_active = true
     plugin.Budget.yield_now()
     sync_inline(mut s)
 }
