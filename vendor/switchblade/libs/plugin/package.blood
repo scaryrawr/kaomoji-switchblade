@@ -3,7 +3,7 @@ Package {
     name: "plugin"
     caps: []
     batches: [
-        Batch { name: "plugin", include: ["libs/plugin/*.blood"], exclude: ["libs/plugin/*_tests.blood"] }
-        Batch { name: "tests", marks: [.Leaf], include: ["libs/plugin/*_tests.blood"] }
+        Batch { name: "plugin", include: ["vendor/switchblade/libs/plugin/*.blood"], exclude: ["vendor/switchblade/libs/plugin/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Leaf], include: ["vendor/switchblade/libs/plugin/*_tests.blood"] }
     ]
 }

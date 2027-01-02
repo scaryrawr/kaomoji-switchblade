@@ -37,7 +37,7 @@ cp -R data tools vendor "$TMP/src/"
 STAGE="$TMP/stage"
 mkdir -p "$STAGE/plugin" "$STAGE/plugin-wasm" "$STAGE/guest"
 cp "$TMP/src/vendor/switchblade/libs/plugin/"*.blood "$STAGE/plugin/"
-sed 's#libs/plugin/#plugin/#g' \
+sed -e 's#vendor/switchblade/libs/plugin/#plugin/#g' -e 's#libs/plugin/#plugin/#g' \
     "$TMP/src/vendor/switchblade/libs/plugin/package.blood" > "$STAGE/plugin/package.blood"
 cp "$TMP/src/vendor/switchblade/plugins/wasm/"*.blood "$STAGE/plugin-wasm/"
 cp "$TMP/src/package.blood" "$TMP/src/plugin.blood" "$TMP/src/data.blood" "$STAGE/guest/"

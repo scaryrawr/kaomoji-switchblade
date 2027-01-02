@@ -15,8 +15,9 @@ priv const GRID_COLUMNS: u8 = 5
 priv const INLINE_ITEMS: u64 = 5
 priv const SUMMARY_KEYWORDS: u64 = 4
 priv const SCAN_CHUNK_BYTES: u64 = 131_072
-priv const RANK_CATEGORIES_PER_TURN: u64 = 128
-priv const RANK_FUEL_CHECK: u64 = 4
+priv const RANK_FUEL_CHECK: u64 = 8
+/// Leave room for sorting and filling the first results page within the same turn.
+priv const RANK_FUEL_RESERVE: u64 = 1_500_000
 priv const FUEL_RESERVE: u64 = 400_000
 
 /// One dataset category: byte range into `kaomoji_data.TSV` plus its raw keyword string.
@@ -461,20 +462,19 @@ priv fn begin_ranking(mut s: State) needs { plugin.Budget } {
     s.page_items = []
     s.page_offset = 0
     s.rank_active = true
-    plugin.Budget.yield_now()
+    continue_ranking(mut s)
 }
 
-/// Score a bounded batch of categories. Strong matches win when present; otherwise the complete
-/// subsequence fallback is retained. No query turn scans all 535 categories at once.
+/// Score categories until ranking completes or the current turn's fuel nears the reserve.
+/// Normal queries finish in one turn; unusually tight fuel yields cooperatively via `Continue`.
 priv fn continue_ranking(mut s: State) needs { plugin.Budget } {
     if !s.rank_active { return }
-    let end = std.num.min(s.rank_scan_pos + RANK_CATEGORIES_PER_TURN, s.cats.len())
-    while s.rank_scan_pos < end {
-        if s.rank_scan_pos > 0 && s.rank_scan_pos % RANK_FUEL_CHECK == 0 && plugin.Budget.remaining() < FUEL_RESERVE {
+    while s.rank_scan_pos < s.cats.len() {
+        if s.rank_scan_pos > 0 && s.rank_scan_pos % RANK_FUEL_CHECK == 0 && plugin.Budget.remaining() < RANK_FUEL_RESERVE {
             plugin.Budget.yield_now()
             return
         }
-        let cat = s.cats[s.rank_scan_pos].clone()
+        let cat = s.cats[s.rank_scan_pos]
         let full = cat_score(cat, s.tokens)
         let strong = cat_score_strong(cat, s.tokens)
         if full > 0 || strong > 0 {
@@ -486,10 +486,6 @@ priv fn continue_ranking(mut s: State) needs { plugin.Budget } {
             })
         }
         s.rank_scan_pos += 1
-    }
-    if s.rank_scan_pos < s.cats.len() {
-        plugin.Budget.yield_now()
-        return
     }
     s.rank_active = false
     let any_strong = s.rank_scored.any(|sc: Scored| -> bool { sc.strong })
@@ -516,6 +512,18 @@ priv fn continue_ranking(mut s: State) needs { plugin.Budget } {
         // finds nothing, scan_text_chunk restores these ranked categories.
         reset_page_state(mut s, .Text)
         s.fallback_to_ranked = true
+    }
+    if s.result_kind is .Text {
+        // Start scanning on the next turn with a fresh fuel budget instead of sharing this
+        // turn's remainder with a raw-text window.
+        s.page_active = true
+        s.page_offset = s.emitted
+        s.page_items = []
+        s.page_final = false
+        s.page_has_more = true
+        s.page_loading = true
+        plugin.Budget.yield_now()
+        return
     }
     start_page(mut s)
 }
@@ -647,11 +655,24 @@ priv fn cat_score(cat: Category, tokens: Vec<str>) -> u64 {
     total
 }
 
+/// Score comma-separated keywords without building delimiter strings for every comparison.
 priv fn match_score_strong(raw: str, token: str) -> u64 {
     if raw.is_empty() || token.is_empty() { return 0 }
-    if raw == token || raw.starts_with("${token},") || raw.ends_with(",${token}") || raw.contains(",${token},") { return 100 }
-    if raw.starts_with(token) || raw.contains(",${token}") { return 80 }
-    if raw.contains(token) { return 60 }
+    let comma_prefixed = false
+    let found = false
+    let from: u64 = 0
+    while from < raw.len() {
+        let hit = raw.find_from(token, from) catch { std.NotFound { .. } => break }
+        let end = hit + token.len()
+        let left_boundary = hit == 0 || raw.byte(hit - 1) == ','
+        let right_boundary = end == raw.len() || raw.byte(end) == ','
+        if left_boundary && right_boundary { return 100 }
+        if hit > 0 && raw.byte(hit - 1) == ',' { comma_prefixed = true }
+        found = true
+        from = hit + 1
+    }
+    if raw.starts_with(token) || comma_prefixed { return 80 }
+    if found { return 60 }
     0
 }
 
@@ -677,12 +698,7 @@ priv fn is_subsequence(needle: str, hay: str) -> bool {
 }
 
 priv fn tokenize(q: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for part in q.split(" ") {
-        let t = std.text.trim(part)
-        if !t.is_empty() { out.push(t) }
-    }
-    out
+    std.text.split_whitespace(q)
 }
 
 /// First few keywords of a raw list as a one-line subtitle.

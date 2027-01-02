@@ -1,0 +1,6 @@
+/// Workspace members for repository-wide Blood checks and lint.
+/// The guest package at the root depends on the vendored plugin SDK.
+Workspace {
+    toolchain: "0.0.30"
+    members: ["vendor/switchblade/libs/plugin"]
+}
